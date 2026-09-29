@@ -10,13 +10,15 @@
 import datetime
 import json
 import os
+import random
 import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
+from urllib import error as urllib_error
 
 from env import load_env_file
 from feishu import build_daily_card, send_card_to_open_ids
-from net import get_text, post_json
+from net import HttpJsonError, get_text, post_json
 
 load_env_file()
 
@@ -93,8 +95,9 @@ ARXIV_REQUEST_DELAY_SECONDS = float(os.environ.get("ARXIV_REQUEST_DELAY_SECONDS"
 ARXIV_REQUEST_TIMEOUT_SECONDS = int(os.environ.get("ARXIV_REQUEST_TIMEOUT_SECONDS", "45"))
 ARXIV_RETRY_ATTEMPTS = max(1, int(os.environ.get("ARXIV_RETRY_ATTEMPTS", "3")))
 ARXIV_RETRY_BACKOFF_SECONDS = float(os.environ.get("ARXIV_RETRY_BACKOFF_SECONDS", "5"))
-SUMMARY_DISPLAY_MAX_CHARS = int(os.environ.get("SUMMARY_DISPLAY_MAX_CHARS", "48"))
+SUMMARY_DISPLAY_MAX_CHARS = int(os.environ.get("SUMMARY_DISPLAY_MAX_CHARS", "96"))
 PRECISE_RETRY_ATTEMPTS = int(os.environ.get("PRECISE_RETRY_ATTEMPTS", "2"))
+SUMMARY_RETRY_BACKOFF_SECONDS = float(os.environ.get("SUMMARY_RETRY_BACKOFF_SECONDS", "2"))
 HUMANIZE_RETRY_ATTEMPTS = int(os.environ.get("HUMANIZE_RETRY_ATTEMPTS", "2"))
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 SENT_PAPERS_PATH = os.environ.get(
@@ -285,23 +288,21 @@ DESIGN_BRIDGE_TERMS = [
     "design practice",
     "design collaboration",
     "design communication",
+    "co-design",
+    "participatory design",
+    "creativity support",
     "creativity",
     "creative",
     "llm-assisted writing",
     "ai-assisted writing",
     "writing tool",
-    "collaboration",
-    "communication",
+    "human-ai collaboration",
+    "human-ai interaction",
+    "human-centered ai",
     "student-ai interaction",
     "learner-ai interaction",
     "ai tutor",
     "learning assistant",
-    "interaction",
-    "interactive",
-    "interface",
-    "sensemaking",
-    "steering",
-    "workflow",
 ]
 
 PAPER_TYPE_RULES = [
@@ -1015,8 +1016,12 @@ def is_low_editorial_value(paper: Dict[str, Any]) -> bool:
 # 4. 人话版
 # --------------------------------------------------------------------------
 
+class SummaryGenerationError(RuntimeError):
+    """The configured model could not produce a trustworthy paper summary."""
+
+
 def summarize(paper: Dict[str, Any]) -> str:
-    """返回一句话人话版。支持 OpenAI / Anthropic；没 key 时用保守占位句。"""
+    """返回一句话人话版；线上模型失败时抛错，禁止发送占位句。"""
     provider = os.environ.get("SUMMARY_PROVIDER", "").strip().lower()
     if not provider:
         if os.environ.get("OPENAI_API_KEY"):
@@ -1024,31 +1029,114 @@ def summarize(paper: Dict[str, Any]) -> str:
         elif os.environ.get("ANTHROPIC_API_KEY"):
             provider = "anthropic"
 
-    try:
-        if provider == "openai" and os.environ.get("OPENAI_API_KEY"):
-            precise = generate_precise_summary(paper, provider) or fallback_summary(paper)
-            return humanize_summary(precise, paper, provider) or precise
-        if provider == "anthropic" and os.environ.get("ANTHROPIC_API_KEY"):
-            precise = generate_precise_summary(paper, provider) or fallback_summary(paper)
-            return humanize_summary(precise, paper, provider) or precise
-    except Exception as exc:
-        print(f"[warn] 摘要失败 {paper.get('id', '')}: {exc}")
+    if not provider:
+        return fallback_summary(paper)
+    if provider not in {"openai", "anthropic"}:
+        raise SummaryGenerationError(f"不支持的 SUMMARY_PROVIDER：{provider}")
 
-    return fallback_summary(paper)
+    required_key = "OPENAI_API_KEY" if provider == "openai" else "ANTHROPIC_API_KEY"
+    if not os.environ.get(required_key):
+        raise SummaryGenerationError(
+            f"SUMMARY_PROVIDER={provider}，但没有配置 {required_key}"
+        )
+
+    try:
+        precise = generate_precise_summary(paper, provider)
+    except SummaryGenerationError:
+        raise
+    except Exception as exc:
+        raise SummaryGenerationError(
+            f"摘要失败 {paper.get('id', '')}：{exc}"
+        ) from exc
+
+    final_summary = humanize_summary(precise, paper, provider) or precise
+    if is_generic_fallback_summary(final_summary, paper):
+        raise SummaryGenerationError(
+            f"摘要失败 {paper.get('id', '')}：模型没有返回可用内容"
+        )
+    return final_summary
 
 
 def generate_precise_summary(paper: Dict[str, Any], provider: str) -> str:
     for attempt in range(PRECISE_RETRY_ATTEMPTS + 1):
-        if provider == "openai":
-            raw = summarize_with_openai(paper)
-        elif provider == "anthropic":
-            raw = summarize_with_anthropic(paper)
-        else:
-            return ""
+        try:
+            if provider == "openai":
+                raw = summarize_with_openai(paper)
+            elif provider == "anthropic":
+                raw = summarize_with_anthropic(paper)
+            else:
+                raise SummaryGenerationError(f"不支持的摘要服务：{provider}")
+        except Exception as exc:
+            if attempt >= PRECISE_RETRY_ATTEMPTS or not is_retryable_summary_error(exc):
+                raise SummaryGenerationError(
+                    f"摘要 API 失败 {paper.get('id', '')}：{format_api_error(exc)}"
+                ) from exc
+            delay = summary_retry_delay(exc, attempt)
+            print(
+                f"[warn] 摘要 API 临时失败 {paper.get('id', '')}，"
+                f"{delay:.1f} 秒后重试（{attempt + 1}/{PRECISE_RETRY_ATTEMPTS}）："
+                f"{format_api_error(exc)}"
+            )
+            if delay > 0:
+                time.sleep(delay)
+            continue
+
         precise = normalize_summary(raw, paper)
-        if is_precise_generation_complete(raw, precise):
+        if is_precise_generation_complete(raw, precise) and not is_generic_fallback_summary(
+            precise, paper
+        ):
             return precise
-    return ""
+        if attempt < PRECISE_RETRY_ATTEMPTS:
+            print(
+                f"[warn] 摘要格式无效 {paper.get('id', '')}，"
+                f"重试（{attempt + 1}/{PRECISE_RETRY_ATTEMPTS}）"
+            )
+
+    raise SummaryGenerationError(
+        f"摘要失败 {paper.get('id', '')}：模型连续返回空白、不完整或占位内容"
+    )
+
+
+def api_error_code(exc: Exception) -> str:
+    if not isinstance(exc, HttpJsonError) or not isinstance(exc.body, dict):
+        return ""
+    error_body = exc.body.get("error", exc.body)
+    if not isinstance(error_body, dict):
+        return ""
+    return str(error_body.get("code") or error_body.get("type") or "").strip().lower()
+
+
+def is_retryable_summary_error(exc: Exception) -> bool:
+    if isinstance(exc, HttpJsonError):
+        code = api_error_code(exc)
+        non_retryable_codes = {
+            "billing_hard_limit_reached",
+            "insufficient_quota",
+            "organization_spend_limit_exceeded",
+            "organization_usage_limit_exceeded",
+            "project_spend_limit_exceeded",
+        }
+        if code in non_retryable_codes:
+            return False
+        return exc.status in {408, 409, 429, 500, 502, 503, 504}
+    return isinstance(exc, (ConnectionError, TimeoutError, urllib_error.URLError))
+
+
+def summary_retry_delay(exc: Exception, attempt: int) -> float:
+    if isinstance(exc, HttpJsonError) and exc.retry_after is not None:
+        return exc.retry_after
+    base = max(0.0, SUMMARY_RETRY_BACKOFF_SECONDS) * (2 ** attempt)
+    return base * (1 + random.random() * 0.25)
+
+
+def format_api_error(exc: Exception) -> str:
+    if not isinstance(exc, HttpJsonError):
+        return str(exc)
+    code = api_error_code(exc)
+    detail = f"HTTP {exc.status}"
+    if code:
+        detail += f" / {code}"
+    return detail
 
 
 def is_precise_generation_complete(raw: str, precise: str) -> bool:
@@ -1149,7 +1237,7 @@ def humanize_summary(summary: str, paper: Dict[str, Any], provider: str) -> str:
 
 
 def should_humanize_summary() -> bool:
-    value = os.environ.get("HUMANIZE_SUMMARY", "1").strip().lower()
+    value = os.environ.get("HUMANIZE_SUMMARY", "0").strip().lower()
     return value not in {"0", "false", "no", "off"}
 
 
@@ -1740,6 +1828,14 @@ def has_concrete_consequence(text: str) -> bool:
     return any(marker in text for marker in consequence_markers)
 
 
+def generic_fallback_summary(paper: Dict[str, Any]) -> str:
+    return f"围绕「{paper['title']}」这个问题做研究。"
+
+
+def is_generic_fallback_summary(text: str, paper: Dict[str, Any]) -> bool:
+    return text.strip() == generic_fallback_summary(paper)
+
+
 def fallback_summary(paper: Dict[str, Any]) -> str:
     blob = f"{paper['title']} {paper['abstract']}".lower()
     if "cross-reality transitions" in blob:
@@ -1764,7 +1860,7 @@ def fallback_summary(paper: Dict[str, Any]) -> str:
         return "跨文化设计协作里，同一个设计表达可能会被不同背景的人读出不同意思。"
     if "virtual reality" in blob or "augmented reality" in blob or "mixed reality" in blob:
         return "XR 系统好不好用，往往卡在场景切换、身体操作和理解方式这些细节上。"
-    return f"围绕「{paper['title']}」这个问题做研究。"
+    return generic_fallback_summary(paper)
 
 
 SUMMARY_PROMPT = """你是给 HCI / XR / AI Design 研究者做每日论文速递的一句话编辑。
@@ -1777,6 +1873,7 @@ SUMMARY_PROMPT = """你是给 HCI / XR / AI Design 研究者做每日论文速�
 - 不要按照 Abstract 的句子顺序翻译，也不要堆学术术语。
 - 先自己判断论文真正想解决的核心问题、最关键的方法/观点，以及它相比已有工作的“新东西”是什么，再重新组织成一个普通人能快速理解的故事。
 - 优先用“以前大家通常怎么做 -> 这里有什么问题 -> 作者换了什么思路 -> 结果意味着什么”的结构，但最后必须压成一句话。
+- 默认写成 70-110 个中文字符左右；宁可保留方法、对象、关键结果，也不要压成只剩标题式短句。
 - 不要只说论文“研究了什么主题”，要说清楚它“到底干了件什么事”。
 - 可以保留论文真正重要的术语，但第一次出现时要顺手翻成人话，不要让术语主导表达。
 - 不要以「这篇」「本文」「该研究」「本论文」开头。

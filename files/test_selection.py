@@ -135,6 +135,49 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(filtered, [])
         self.assertEqual(stats.get("weak_relevance"), 1)
 
+    def test_generic_ai_interface_words_do_not_count_as_ai_design(self):
+        papers = [
+            paper(
+                "2609.30137v1",
+                "Screen Before You Serve: Simulation for Production Customer Experience AI Agents at 140M Scale",
+                "Synthetic customers react to agent responses and simulated tool outputs enable multi-step agentic workflows without invoking production backends.",
+                categories=["cs.AI"],
+            ),
+            paper(
+                "2609.28587v1",
+                "NumericJev: Jev-like LLM Numerical Decoding with Multiway Decision Trees",
+                "We propose a numerical decoding algorithm for any LLM with a structured-choice interface and evaluate it on an arithmetic benchmark.",
+                categories=["cs.CL"],
+            ),
+            paper(
+                "2609.30210v1",
+                "The Alignment Illusion in Multimodal Large Language Models",
+                "We analyze visual-text similarity in multimodal large language models and test whether scalar alignment scores reflect cross-modal interaction.",
+                categories=["cs.CV"],
+            ),
+        ]
+        stats = {}
+
+        filtered = main.coarse_filter(papers, stats)
+
+        self.assertEqual(filtered, [])
+        self.assertEqual(stats.get("weak_relevance"), 3)
+
+    def test_explicit_ai_creativity_context_counts_as_ai_design(self):
+        papers = [
+            paper(
+                "2609.30000v1",
+                "LLM-Assisted Writing for Creative Practice",
+                "We study how writers use a large language model in creative practice and how the tool changes revision decisions.",
+                categories=["cs.CL"],
+            )
+        ]
+
+        filtered = main.coarse_filter(papers, {})
+
+        self.assertEqual(len(filtered), 1)
+        self.assertIn("AI+设计/协作", filtered[0]["_relevance_labels"])
+
     def test_coarse_filter_accepts_xr_context(self):
         papers = [
             paper(
@@ -149,6 +192,18 @@ class SelectionTests(unittest.TestCase):
 
         self.assertEqual(len(filtered), 1)
         self.assertIn("XR/空间交互", filtered[0]["_relevance_labels"])
+
+    def test_second_pass_humanize_is_opt_in(self):
+        old_value = os.environ.pop("HUMANIZE_SUMMARY", None)
+        try:
+            self.assertFalse(main.should_humanize_summary())
+            os.environ["HUMANIZE_SUMMARY"] = "1"
+            self.assertTrue(main.should_humanize_summary())
+        finally:
+            if old_value is None:
+                os.environ.pop("HUMANIZE_SUMMARY", None)
+            else:
+                os.environ["HUMANIZE_SUMMARY"] = old_value
 
 
 if __name__ == "__main__":

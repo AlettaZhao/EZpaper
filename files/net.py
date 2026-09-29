@@ -3,6 +3,21 @@ from typing import Any, Dict, Optional
 from urllib import error, parse, request
 
 
+class HttpJsonError(RuntimeError):
+    """HTTP failure with structured details for retry decisions."""
+
+    def __init__(
+        self,
+        status: int,
+        body: Any,
+        retry_after: Optional[float] = None,
+    ) -> None:
+        self.status = status
+        self.body = body
+        self.retry_after = retry_after
+        super().__init__({"status": status, "body": body})
+
+
 def get_text(
     url: str,
     params: Optional[Dict[str, Any]] = None,
@@ -46,7 +61,14 @@ def post_json(
             parsed: Any = json.loads(text)
         except json.JSONDecodeError:
             parsed = text[:500]
-        raise RuntimeError({"status": exc.code, "body": parsed}) from exc
+        retry_after = None
+        raw_retry_after = exc.headers.get("Retry-After") if exc.headers else None
+        if raw_retry_after:
+            try:
+                retry_after = max(0.0, float(raw_retry_after))
+            except ValueError:
+                pass
+        raise HttpJsonError(exc.code, parsed, retry_after=retry_after) from exc
 
     if not text:
         return {}

@@ -152,6 +152,17 @@ ALLOW_REPEAT_PAPERS=0
 
 `MAX_PAPER_AGE_DAYS` 控制新鲜度窗口。`ALLOW_REPEAT_PAPERS=1` 可以临时允许已推送论文再次出现，适合你想复查筛选效果的时候。
 
+摘要参数：
+
+```text
+HUMANIZE_SUMMARY=0
+SUMMARY_DISPLAY_MAX_CHARS=96
+```
+
+`HUMANIZE_SUMMARY=0` 是默认值：主摘要 prompt 已经直接生成最终可读的一句话。只有想启用旧的二次压缩改写时才设为 `1`；这时 `SUMMARY_DISPLAY_MAX_CHARS` 会控制压缩上限。
+
+模型遇到临时限流或服务过载时，会按 `PRECISE_RETRY_ATTEMPTS` 和 `SUMMARY_RETRY_BACKOFF_SECONDS` 有限重试。鉴权、额度或模型权限错误不会发送占位摘要：任务会直接失败，飞书也不会收到一张看似成功但内容无效的卡片。
+
 ## 输出体验
 
 飞书卡片每篇论文包含：
