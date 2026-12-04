@@ -6,6 +6,16 @@
 
 <p align="center">每天自动从 arXiv 挑出与你研究方向最相关的论文，用一句中文讲清楚“它到底做了什么”，再把精选结果推送到飞书。</p>
 
+<p align="center">
+  <a href="https://github.com/AlettaZhao/EZpaper/actions/workflows/tests.yml"><img alt="tests" src="https://github.com/AlettaZhao/EZpaper/actions/workflows/tests.yml/badge.svg"></a>
+  <img alt="Python 3.11" src="https://img.shields.io/badge/python-3.11-3776AB?logo=python&logoColor=white">
+  <img alt="source: arXiv" src="https://img.shields.io/badge/source-arXiv-B31B1B?logo=arxiv&logoColor=white">
+  <img alt="LLM: OpenAI | Anthropic" src="https://img.shields.io/badge/LLM-OpenAI%20%7C%20Anthropic-6B4FBB">
+  <img alt="push: Feishu" src="https://img.shields.io/badge/push-%E9%A3%9E%E4%B9%A6%20Feishu-3370FF">
+  <img alt="runs daily on GitHub Actions" src="https://img.shields.io/badge/runs-daily%20on%20GitHub%20Actions-2088FF?logo=githubactions&logoColor=white">
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-f2c46d"></a>
+</p>
+
 EZpaper 面向不想每天手动刷 arXiv 的研究者。它会完成 **抓取 → 去重 → 相关性筛选 → LLM 一句话总结 → 飞书卡片推送**，默认每天只留下 3–5 篇真正值得打开的论文。
 
 ## 效果展示
